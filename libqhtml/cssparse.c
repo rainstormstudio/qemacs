@@ -1022,20 +1022,35 @@ void css_parse_style_sheet(CSSStyleSheet *s, CSSParseState *b)
                 media = 0;
                 for (;;) {
                     bskip_spaces(b, &ch);
-                    read_ident(b, &ch, tag, sizeof(tag));
-                    val = css_get_enum(tag, "tty,screen,print,tv,speech,all");
-                    if (val < 0 || val == 5)
-                        media = CSS_MEDIA_ALL;
-                    else
-                        media |= (1 << val);
-                    bskip_spaces(b, &ch);
+                    if (ch == EOF || ch == '{')
+                        break;
                     if (ch == ',') {
                         ch = bgetc(b);
-                    } else if (ch == '{' || ch == EOF) {
+                    } else if (ch == '(') {
+                        /* skip media feature expression */
+                        int depth = 0;
+                        do {
+                            if (ch == '(')
+                                depth++;
+                            else if (ch == ')')
+                                depth--;
+                            ch = bgetc(b);
+                        } while (depth > 0 && ch != EOF);
+                    } else if (qe_isalnum_(ch) || ch == '*' || ch == '-') {
+                        read_ident(b, &ch, tag, sizeof(tag));
+                        val = css_get_enum(tag, "tty,screen,print,tv,speech,all");
+                        if (val == 5)
+                            media = CSS_MEDIA_ALL;
+                        else if (val >= 0)
+                            media |= (1 << val);
+                    } else {
                         ch = bgetc(b);
-                        break;
                     }
                 }
+                if (media == 0)
+                    media = CSS_MEDIA_ALL;
+                if (ch == '{')
+                    ch = bgetc(b);
                 goto redo;
             case 1:
                 /* @page */

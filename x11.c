@@ -900,12 +900,13 @@ static XCharStruct *get_char_struct(QEFont *font, char32_t cc) {
 }
 
 static XCharStruct *handle_fallback(QEditScreen *s, QEFont **out_font,
-                                    QEFont *font, char32_t cc)
+                                    QEFont *font, char32_t *ccp)
 {
     XFontStruct *xfont;
     XCharStruct *cs;
     int fallback_count;
     QEFont *font1;
+    char32_t cc = *ccp;
 
     /* fallback case */
     for (fallback_count = 1; fallback_count < 5; fallback_count++) {
@@ -921,12 +922,22 @@ static XCharStruct *handle_fallback(QEditScreen *s, QEFont **out_font,
         release_font(s, font1);
     }
 
-    /* really no glyph : use default char in current font */
+    /* really no glyph: use default char in current font */
     /* Should have half-width and full-width default char patterns */
     xfont = font->priv_data;
-    cs = get_char_struct(font, xfont->default_char);
     *out_font = lock_font(s, font);
-    return cs;
+    cs = get_char_struct(font, xfont->default_char);
+    if (cs) {
+        *ccp = xfont->default_char;
+        return cs;
+    }
+    /* default_char is not necessarily present in the font */
+    cs = get_char_struct(font, '?');
+    if (cs) {
+        *ccp = '?';
+        return cs;
+    }
+    return NULL;
 }
 
 static void x11_dpy_text_metrics(QEditScreen *s, QEFont *font,
@@ -949,7 +960,7 @@ static void x11_dpy_text_metrics(QEditScreen *s, QEFont *font,
             x += cs->width;
         } else {
             /* no glyph: use a fallback font */
-            cs = handle_fallback(s, &font1, font, cc);
+            cs = handle_fallback(s, &font1, font, &cc);
             if (cs) {
                 x += cs->width;
                 metrics->font_ascent = max_int(metrics->font_ascent, font1->ascent);
@@ -994,11 +1005,11 @@ static void x11_dpy_draw_text(QEditScreen *s, QEFont *font,
             font1 = font; /* most common case */
         } else {
             /* complicated case: fallback */
-            cs = handle_fallback(s, &font1, font, cc);
+            cs = handle_fallback(s, &font1, font, &cc);
             if (!cs) {
-                /* still no char: use default glyph */
-                xfont = font->priv_data;
-                cc = xfont->default_char;
+                /* no glyph in any font: skip this character */
+                release_font(s, font1);
+                continue;
             }
         }
         /* flush previous chars if font change needed */
