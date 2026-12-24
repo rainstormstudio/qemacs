@@ -306,6 +306,9 @@ ifdef CONFIG_SDL
   OBJS+= sdl.o
   CFLAGS += $(SDL_CFLAGS)
   LIBS += $(SDL_LIBS)
+  ifdef CONFIG_SDL_WIN32
+    LIBS += -ladvapi32
+  endif
 endif
 endif	# TARGET_TINY
 

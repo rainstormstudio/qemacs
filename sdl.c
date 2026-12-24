@@ -34,7 +34,10 @@
 #ifdef CONFIG_FONTCONFIG
 #include <fontconfig/fontconfig.h>
 #endif
-#ifdef CONFIG_WIN32
+#if defined(CONFIG_WIN32) || defined(CONFIG_SDL_WIN32) || defined(_WIN32) || defined(__CYGWIN__)
+#define SDL_WIN32_FONTS 1
+#endif
+#ifdef SDL_WIN32_FONTS
 #include <windows.h>
 #endif
 
@@ -57,6 +60,9 @@ typedef struct SDLFontData {
     char family[256];
     int style;
     int size;
+    char32_t *missing;
+    int nb_missing;
+    int max_missing;
 } SDLFontData;
 
 typedef struct SDLState {
@@ -69,6 +75,7 @@ typedef struct SDLState {
     URLTimer *timer;
     int sdl_initialized;
     int ttf_initialized;
+    int text_input_active;
     int suppress_text_input;
 } SDLState;
 
@@ -79,7 +86,7 @@ static int sdl_fontconfig_initialized;
 #endif
 
 static const char * const sdl_default_fonts[NB_FONT_FAMILIES] = {
-#ifdef CONFIG_WIN32
+#ifdef SDL_WIN32_FONTS
     "Consolas,Courier New",
     "Times New Roman,Georgia",
     "Segoe UI,Arial",
@@ -91,7 +98,7 @@ static const char * const sdl_default_fonts[NB_FONT_FAMILIES] = {
 };
 
 static const char * const sdl_fallback_families[] = {
-#ifdef CONFIG_WIN32
+#ifdef SDL_WIN32_FONTS
     "Segoe UI", "Arial", "Tahoma",
     "Microsoft YaHei", "SimSun", "NSimSun", "SimHei",
     "Meiryo", "Yu Gothic", "Malgun Gothic", "MS Gothic", "MingLiU",
@@ -127,7 +134,7 @@ static int sdl_is_path(const char *str)
     return strchr(str, '/') || strchr(str, '\\');
 }
 
-#ifdef CONFIG_WIN32
+#ifdef SDL_WIN32_FONTS
 
 static int sdl_strncasecmp(const char *s1, const char *s2, int n)
 {
@@ -170,54 +177,67 @@ static int sdl_win_font_name_score(const char *name, const char *family)
     return score;
 }
 
+static int sdl_win_utf16_to_utf8(const WCHAR *src, char *dst, int dst_size)
+{
+    int len = WideCharToMultiByte(CP_UTF8, 0, src, -1, dst, dst_size, NULL, NULL);
+    return len > 0 && len <= dst_size;
+}
+
 static int sdl_win_find_font_file(const char *family, char *path, int path_size)
 {
-    static const char * const subkey =
-        "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts";
+    static const WCHAR subkey[] =
+        L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts";
     HKEY roots[2] = { HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE };
-    char windir[MAX_PATH];
+    WCHAR windir[MAX_PATH];
+    char windir8[MAX_FILENAME_SIZE];
     int best_score = 0;
     int found = 0;
     DWORD windir_len;
     int i;
 
-    windir_len = GetWindowsDirectoryA(windir, sizeof(windir));
-    if (windir_len == 0 || windir_len >= sizeof(windir))
-        windir[0] = '\0';
+    windir_len = GetWindowsDirectoryW(windir, (UINT)countof(windir));
+    if (windir_len == 0 || windir_len >= countof(windir)
+    ||  !sdl_win_utf16_to_utf8(windir, windir8, sizeof(windir8))) {
+        windir8[0] = '\0';
+    }
 
     for (i = 0; i < 2; i++) {
         HKEY key;
         DWORD index;
 
-        if (RegOpenKeyExA(roots[i], subkey, 0, KEY_READ, &key) != ERROR_SUCCESS)
+        if (RegOpenKeyExW(roots[i], subkey, 0, KEY_READ, &key) != ERROR_SUCCESS)
             continue;
 
         for (index = 0;; index++) {
-            char name[512];
-            char data[MAX_PATH];
-            DWORD name_len = sizeof(name) - 1;
-            DWORD data_len = sizeof(data) - 1;
+            WCHAR name[512];
+            WCHAR data[MAX_PATH];
+            DWORD name_len = countof(name);
+            DWORD data_len = sizeof(data);
             DWORD type = 0;
-            int score;
+            char name8[1024], data8[MAX_FILENAME_SIZE];
             char full_path[MAX_FILENAME_SIZE];
+            int score;
 
-            if (RegEnumValueA(key, index, name, &name_len, NULL,
-                              &type, (BYTE *)data, &data_len) != ERROR_SUCCESS)
+            if (RegEnumValueW(key, index, name, &name_len, NULL,
+                              &type, (LPBYTE)data, &data_len) != ERROR_SUCCESS)
                 break;
             if (type != REG_SZ)
                 continue;
-            name[name_len] = '\0';
-            data[data_len] = '\0';
-            score = sdl_win_font_name_score(name, family);
+            name[countof(name) - 1] = L'\0';
+            data[countof(data) - 1] = L'\0';
+            if (!sdl_win_utf16_to_utf8(name, name8, sizeof(name8))
+            ||  !sdl_win_utf16_to_utf8(data, data8, sizeof(data8)))
+                continue;
+            score = sdl_win_font_name_score(name8, family);
             if (score <= best_score)
                 continue;
-            if (strchr(data, '\\') || strchr(data, ':')) {
-                pstrcpy(full_path, sizeof(full_path), data);
-            } else if (windir[0]) {
+            if (strchr(data8, '\\') || strchr(data8, ':')) {
+                pstrcpy(full_path, sizeof(full_path), data8);
+            } else if (windir8[0]) {
                 snprintf(full_path, sizeof(full_path), "%s\\Fonts\\%s",
-                         windir, data);
+                         windir8, data8);
             } else {
-                pstrcpy(full_path, sizeof(full_path), data);
+                pstrcpy(full_path, sizeof(full_path), data8);
             }
             if (!sdl_file_exists(full_path))
                 continue;
@@ -275,7 +295,7 @@ static int sdl_win_resolve_family(const char *family, char *path, int path_size)
     return sdl_win_find_font_file(family, path, path_size);
 }
 
-#endif /* CONFIG_WIN32 */
+#endif /* SDL_WIN32_FONTS */
 
 #ifdef CONFIG_FONTCONFIG
 
@@ -378,7 +398,7 @@ static int sdl_resolve_font_list(const char *families, int bold, int italic,
                                  int *facep)
 {
     *facep = 0;
-#ifndef CONFIG_WIN32
+#ifndef SDL_WIN32_FONTS
 #ifdef CONFIG_FONTCONFIG
     if (sdl_fc_resolve_font(families, bold, italic, need_char,
                             path, path_size, facep))
@@ -487,6 +507,33 @@ static int sdl_font_has_file(SDLFontData *fd, const char *path, int face)
     return 0;
 }
 
+static int sdl_font_is_missing(SDLFontData *fd, char32_t cc)
+{
+    int i;
+
+    for (i = 0; i < fd->nb_missing; i++) {
+        if (fd->missing[i] == cc)
+            return 1;
+    }
+    return 0;
+}
+
+static void sdl_font_mark_missing(SDLFontData *fd, char32_t cc)
+{
+    char32_t *p;
+
+    if (fd->nb_missing >= fd->max_missing) {
+        int new_max = fd->max_missing ? fd->max_missing * 2 : 16;
+        if (new_max > 1024)
+            return;
+        p = qe_realloc_array(&fd->missing, new_max);
+        if (!p)
+            return;
+        fd->max_missing = new_max;
+    }
+    fd->missing[fd->nb_missing++] = cc;
+}
+
 static int sdl_font_add_file(QEditScreen *s, QEFont *font, SDLFontData *fd,
                              const char *path, int face, char32_t need_char)
 {
@@ -514,11 +561,6 @@ static int sdl_font_add_file(QEditScreen *s, QEFont *font, SDLFontData *fd,
     dup = qe_strdup(path);
     if (!dup) {
         TTF_CloseFont(ft);
-        return 0;
-    }
-    if (!TTF_AddFallbackFont(fd->font, ft)) {
-        TTF_CloseFont(ft);
-        qe_free(&dup);
         return 0;
     }
     fd->fallbacks[fd->nb_fallbacks].font = ft;
@@ -559,22 +601,28 @@ static void sdl_font_add_missing(QEditScreen *s, QEFont *font, SDLFontData *fd,
     }
 }
 
-static void sdl_font_ensure_glyphs(QEditScreen *s, QEFont *font,
-                                   const char32_t *str, int len)
+static TTF_Font *sdl_font_find_font(QEditScreen *s, QEFont *font,
+                                    SDLFontData *fd, char32_t cc)
 {
-    SDLFontData *fd = font->priv_data;
     int i;
 
-    if (!fd || !fd->font)
-        return;
-    for (i = 0; i < len; i++) {
-        char32_t cc = str[i];
-        if (cc < ' ' || cc == 0x7f)
-            continue;
-        if (TTF_FontHasGlyph(fd->font, cc))
-            continue;
-        sdl_font_add_missing(s, font, fd, cc);
+    if (cc < ' ' || cc == 0x7f)
+        return fd->font;
+    if (TTF_FontHasGlyph(fd->font, cc))
+        return fd->font;
+    for (i = 0; i < fd->nb_fallbacks; i++) {
+        if (TTF_FontHasGlyph(fd->fallbacks[i].font, cc))
+            return fd->fallbacks[i].font;
     }
+    if (sdl_font_is_missing(fd, cc))
+        return fd->font;
+    sdl_font_add_missing(s, font, fd, cc);
+    for (i = 0; i < fd->nb_fallbacks; i++) {
+        if (TTF_FontHasGlyph(fd->fallbacks[i].font, cc))
+            return fd->fallbacks[i].font;
+    }
+    sdl_font_mark_missing(fd, cc);
+    return fd->font;
 }
 
 static int sdl_encode_utf8(char *dst, int dst_size,
@@ -623,11 +671,11 @@ static int sdl_dpy_probe(void)
 {
     if (force_tty)
         return 0;
-#ifdef CONFIG_WIN32
+#ifdef SDL_WIN32_FONTS
     return 2;
 #else
-    if (getenv("SDL_VIDEODRIVER") || getenv("WAYLAND_DISPLAY")
-    ||  getenv("DISPLAY"))
+    if (getenv("SDL_VIDEODRIVER") || getenv("SDL_VIDEO_DRIVER")
+    ||  getenv("WAYLAND_DISPLAY") || getenv("DISPLAY"))
         return 2;
     return 0;
 #endif
@@ -794,6 +842,7 @@ static void sdl_dpy_close_font(QEditScreen *s, QEFont **fontp)
             qe_free(&fd->fallbacks[i].path);
         }
         qe_free(&fd->fallbacks);
+        qe_free(&fd->missing);
         qe_free(&fd);
     }
     memset(font, 0, sizeof(*font));
@@ -807,7 +856,7 @@ static void sdl_dpy_text_metrics(QEditScreen *s, QEFont *font,
 {
     SDLFontData *fd = font->priv_data;
     char utf8[MAX_SCREEN_WIDTH * 4 + 1];
-    int n, w = 0, h = 0;
+    int i = 0, w = 0, h = 0;
 
     if (!fd || !fd->font) {
         metrics->font_ascent = 1;
@@ -815,10 +864,34 @@ static void sdl_dpy_text_metrics(QEditScreen *s, QEFont *font,
         metrics->width = len;
         return;
     }
-    sdl_font_ensure_glyphs(s, font, str, len);
-    n = sdl_encode_utf8(utf8, sizeof(utf8), str, len);
-    if (n > 0)
-        TTF_GetStringSize(fd->font, utf8, n, &w, &h);
+    if (len == 1 && str[0] >= ' ' && str[0] != 0x7f) {
+        TTF_Font *f = sdl_font_find_font(s, font, fd, str[0]);
+        int minx, maxx, miny, maxy, advance;
+
+        if (TTF_GetGlyphMetrics(f, str[0], &minx, &maxx, &miny, &maxy,
+                                &advance)) {
+            w = advance;
+        } else {
+            int n = sdl_encode_utf8(utf8, sizeof(utf8), str, 1);
+            if (n > 0)
+                TTF_GetStringSize(f, utf8, n, &w, &h);
+        }
+    } else {
+        while (i < len) {
+            int start = i, n;
+            TTF_Font *f = sdl_font_find_font(s, font, fd, str[i]);
+
+            i++;
+            while (i < len && sdl_font_find_font(s, font, fd, str[i]) == f)
+                i++;
+            n = sdl_encode_utf8(utf8, sizeof(utf8), str + start, i - start);
+            if (n > 0) {
+                int rw = 0;
+                TTF_GetStringSize(f, utf8, n, &rw, &h);
+                w += rw;
+            }
+        }
+    }
     metrics->font_ascent = font->ascent;
     metrics->font_descent = font->descent;
     metrics->width = w;
@@ -831,22 +904,36 @@ static void sdl_dpy_draw_text(QEditScreen *s, QEFont *font,
     SDLState *st = s->priv_data;
     SDLFontData *fd = font->priv_data;
     char utf8[MAX_SCREEN_WIDTH * 4 + 1];
-    int n, w = 0, h = 0, y0;
+    int i = 0, w = 0, h = 0;
 
     if (!st || !st->surface || !fd || !fd->font)
         return;
-    sdl_font_ensure_glyphs(s, font, str, len);
-    n = sdl_encode_utf8(utf8, sizeof(utf8), str, len);
-    if (n > 0) {
-        TTF_Text *text = TTF_CreateText(st->text_engine, fd->font, utf8, n);
-        if (text) {
-            TTF_SetTextColor(text, QERGB_RED(color), QERGB_GREEN(color),
-                             QERGB_BLUE(color), 255);
-            y0 = y_base - font->ascent;
-            TTF_DrawSurfaceText(text, x0, y0, st->surface);
-            TTF_GetTextSize(text, &w, &h);
-            TTF_DestroyText(text);
+    while (i < len) {
+        int start = i, n, rw = 0, ascent;
+        TTF_Font *f = sdl_font_find_font(s, font, fd, str[i]);
+
+        i++;
+        while (i < len && sdl_font_find_font(s, font, fd, str[i]) == f)
+            i++;
+        n = sdl_encode_utf8(utf8, sizeof(utf8), str + start, i - start);
+        if (n <= 0)
+            continue;
+        TTF_GetStringSize(f, utf8, n, &rw, &h);
+        {
+            TTF_Text *text = TTF_CreateText(st->text_engine, f, utf8, n);
+            if (text) {
+                int y0;
+                TTF_SetTextColor(text, QERGB_RED(color), QERGB_GREEN(color),
+                                 QERGB_BLUE(color), 255);
+                ascent = TTF_GetFontAscent(f);
+                if (ascent < 0)
+                    ascent = 0;
+                y0 = y_base - ascent;
+                TTF_DrawSurfaceText(text, x0 + w, y0, st->surface);
+                TTF_DestroyText(text);
+            }
         }
+        w += rw;
     }
     if (font->style & QE_FONT_DECORATION_MASK) {
         int y0 = y_base - font->ascent;
@@ -894,6 +981,7 @@ static void sdl_dpy_flush(QEditScreen *s)
 static int sdl_dpy_is_user_input_pending(QEditScreen *s)
 {
     (void)s;
+    SDL_PumpEvents();
     return SDL_HasEvents(SDL_EVENT_KEY_DOWN, SDL_EVENT_MOUSE_WHEEL);
 }
 
@@ -978,10 +1066,14 @@ static int sdl_create_surface(QEditScreen *s, int w, int h)
         w = 1;
     if (h < 1)
         h = 1;
-    if (st->surface)
+    if (st->surface) {
         SDL_DestroySurface(st->surface);
-    if (st->texture)
+        st->surface = NULL;
+    }
+    if (st->texture) {
         SDL_DestroyTexture(st->texture);
+        st->texture = NULL;
+    }
     st->surface = SDL_CreateSurface(w, h, SDL_PIXELFORMAT_ARGB8888);
     if (!st->surface)
         return -1;
@@ -1062,6 +1154,7 @@ static int sdl_dpy_init(QEditScreen *s, QEmacsState *qs, int w, int h)
     &&  getenv("WAYLAND_DISPLAY")) {
         SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "wayland,x11");
     }
+    SDL_SetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0");
     if (!SDL_Init(SDL_INIT_VIDEO)) {
         fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
         qe_free(&st);
@@ -1136,7 +1229,10 @@ static int sdl_dpy_init(QEditScreen *s, QEmacsState *qs, int w, int h)
         sdl_dpy_close(s);
         return -1;
     }
-    SDL_StartTextInput(st->window);
+    st->text_input_active = SDL_StartTextInput(st->window);
+    if (!st->text_input_active) {
+        fprintf(stderr, "SDL_StartTextInput: %s\n", SDL_GetError());
+    }
     s->bitmap_format = QEBITMAP_FORMAT_RGBA32;
     s->video_format = QEBITMAP_FORMAT_RGBA32;
     st->timer = url_add_timer(qs->up, SDL_EVENT_POLL_INTERVAL, s,
@@ -1252,17 +1348,23 @@ static void sdl_handle_events(QEditScreen *s)
     SDLState *st = s->priv_data;
     SDL_Event ev;
     int need_expose = 0;
+    int quit_sent = 0;
 
     if (!st || !st->window)
         return;
     while (SDL_PollEvent(&ev)) {
         switch (ev.type) {
         case SDL_EVENT_QUIT:
-            sdl_send_key(s, KEY_QUIT);
-            sdl_send_key(s, KEY_EXIT);
+            if (!quit_sent) {
+                quit_sent = 1;
+                sdl_send_key(s, KEY_QUIT);
+                sdl_send_key(s, KEY_EXIT);
+            }
             break;
         case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
-            if (ev.window.windowID == SDL_GetWindowID(st->window)) {
+            if (ev.window.windowID == SDL_GetWindowID(st->window)
+            &&  !quit_sent) {
+                quit_sent = 1;
                 sdl_send_key(s, KEY_QUIT);
                 sdl_send_key(s, KEY_EXIT);
             }
@@ -1325,7 +1427,20 @@ static void sdl_handle_events(QEditScreen *s)
                 break;
             }
             if (!(mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI))) {
-                st->suppress_text_input = 0;
+                if (!st->text_input_active) {
+                    SDL_Keycode k = SDL_GetKeyFromScancode(ev.key.scancode,
+                                                           mod, true);
+
+                    if (k >= ' ' && k != 0x7f && k < 0x40000000) {
+                        st->suppress_text_input = 1;
+                        sdl_send_key(s, get_modified_key((int)k,
+                                                         state & ~KEY_STATE_SHIFT));
+                    } else {
+                        st->suppress_text_input = 0;
+                    }
+                } else {
+                    st->suppress_text_input = 0;
+                }
                 break;
             }
             key = (int)keycode;

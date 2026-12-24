@@ -38,6 +38,13 @@ if test -n "$HOME" ; then
     fi
 fi
 
+if test -z "$PKG_CONFIG" ; then
+    PKG_CONFIG=pkg-config
+    pkg_config_explicit="no"
+else
+    pkg_config_explicit="yes"
+fi
+
 # default parameters
 prefix="/usr/local"
 cross_prefix=""
@@ -265,6 +272,8 @@ echo "  --disable-x11            disable Xwindow support"
 echo "  --disable-xv             disable Xvideo extension support"
 echo "  --disable-xshm           disable XShm extension support"
 echo "  --disable-xrender        disable Xrender extension support"
+echo "  --enable-sdl             enable SDL3 windowing support"
+echo "  --disable-sdl            disable SDL3 windowing support"
 echo "  --disable-tiny           do not build the very small version"
 echo "  --disable-html           disable graphical html support"
 echo "  --disable-png            disable png support"
@@ -440,32 +449,6 @@ if test "$atari" = "yes" ; then
     targetos="MiNT"
 fi
 
-# SDL3 display support (window/input plus SDL3_ttf font rendering)
-if test "$sdl" != "no" ; then
-    if pkg-config --exists sdl3 sdl3-ttf 2>/dev/null ; then
-        SDL_CFLAGS=`pkg-config --cflags sdl3 sdl3-ttf`
-        SDL_LIBS=`pkg-config --libs sdl3 sdl3-ttf`
-        sdl_found="yes"
-        if test "$win32" != "yes" -a "$cygwin" != "yes" -a "$mingw" != "yes" ; then
-            if pkg-config --exists fontconfig 2>/dev/null ; then
-                fontconfig="yes"
-                SDL_CFLAGS="$SDL_CFLAGS `pkg-config --cflags fontconfig`"
-                SDL_LIBS="$SDL_LIBS `pkg-config --libs fontconfig`"
-            else
-                sdl_found="no"
-            fi
-        fi
-    fi
-    if test "$sdl_found" = "yes" ; then
-        sdl="yes"
-        if test "$html_set" = "no" -a "$win32" != "yes" -a "$cygwin" != "yes" -a "$mingw" != "yes" ; then
-            html="yes"
-        fi
-    else
-        sdl="no"
-    fi
-fi
-
 if test "$win32" = "yes" ; then
     if test "$cygwin" = "yes" ; then
         cross_prefix="i686-pc-mingw32-"
@@ -483,6 +466,9 @@ if test "$win32" = "yes" ; then
     x11="no"
     mmap="no"
     cygwin="no"
+    png="no"
+    ffmpeg="no"
+    html="no"
     exe=".exe"
 fi
 
@@ -512,12 +498,6 @@ if test "$x11" = "no" ; then
     xrender="no"
 fi
 
-if test "$x11" = "no" -a "$haiku" = "no" -a "$sdl" = "no" ; then
-    png="no"
-    ffmpeg="no"
-    html="no"
-fi
-
 # endianness: guess with cpu type. Should also use prefix
 if test "$cpu" = "powerpc" -o "$cpu" = "m68k"; then
     bigendian="yes"
@@ -527,6 +507,54 @@ cc="${cross_prefix}${cc}"
 ar="${cross_prefix}${ar}"
 size="${cross_prefix}${size}"
 strip="${cross_prefix}${strip}"
+
+# SDL3 display support (window/input plus SDL3_ttf font rendering)
+sdl_requested="$sdl"
+sdl_win32="no"
+if test "$win32" = "yes" -o "$cygwin" = "yes" -o "$mingw" = "yes" ; then
+    sdl_win32="yes"
+fi
+if test "$tiny_only" = "yes" ; then
+    sdl="no"
+fi
+if test "$sdl" != "no" ; then
+    sdl_found="no"
+    if test -n "$cross_prefix" -a "$pkg_config_explicit" = "no" ; then
+        # Do not pick up host libraries when cross-compiling.
+        :
+    elif $PKG_CONFIG --exists sdl3 sdl3-ttf 2>/dev/null ; then
+        SDL_CFLAGS=`$PKG_CONFIG --cflags sdl3 sdl3-ttf`
+        SDL_LIBS=`$PKG_CONFIG --libs sdl3 sdl3-ttf`
+        sdl_found="yes"
+        if test "$sdl_win32" != "yes" ; then
+            if $PKG_CONFIG --exists fontconfig 2>/dev/null ; then
+                fontconfig="yes"
+                SDL_CFLAGS="$SDL_CFLAGS `$PKG_CONFIG --cflags fontconfig`"
+                SDL_LIBS="$SDL_LIBS `$PKG_CONFIG --libs fontconfig`"
+            else
+                sdl_found="no"
+            fi
+        fi
+    fi
+    if test "$sdl_found" = "yes" ; then
+        sdl="yes"
+        if test "$html_set" = "no" -a "$sdl_win32" != "yes" ; then
+            html="yes"
+        fi
+    else
+        sdl="no"
+        if test "$sdl_requested" = "yes" ; then
+            echo "SDL3 support requested but SDL3, SDL3_ttf, or Fontconfig not found" >&2
+            exit 1
+        fi
+    fi
+fi
+
+if test "$x11" = "no" -a "$haiku" = "no" -a "$sdl" = "no" ; then
+    png="no"
+    ffmpeg="no"
+    html="no"
+fi
 
 # ---
 # check availability of some header files
@@ -770,6 +798,11 @@ fi
 if test "$sdl" = "yes" ; then
   echo "#define CONFIG_SDL 1" >> $TMPH
   echo "CONFIG_SDL=yes" >> $TMPMAK
+fi
+
+if test "$sdl" = "yes" -a "$sdl_win32" = "yes" ; then
+  echo "#define CONFIG_SDL_WIN32 1" >> $TMPH
+  echo "CONFIG_SDL_WIN32=yes" >> $TMPMAK
 fi
 
 if test "$fontconfig" = "yes" ; then
