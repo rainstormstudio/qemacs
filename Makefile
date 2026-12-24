@@ -661,6 +661,9 @@ TAGS: force
 	etags *.[ch]
 
 # autotest target
+ifdef CONFIG_SDL
+test: qe
+endif
 test:
 	$(MAKE) -w -C tests test
 

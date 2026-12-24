@@ -50,6 +50,13 @@ typedef struct SDLFallbackFont {
     int face;
 } SDLFallbackFont;
 
+typedef struct SDLGlyphCacheEntry {
+    TTF_Font *font;
+    char32_t cc;
+    SDL_Surface *surface;
+    TTF_ImageType image_type;
+} SDLGlyphCacheEntry;
+
 typedef struct SDLFontData {
     TTF_Font *font;
     char primary_path[MAX_FILENAME_SIZE];
@@ -57,6 +64,7 @@ typedef struct SDLFontData {
     SDLFallbackFont *fallbacks;
     int nb_fallbacks;
     int max_fallbacks;
+    SDLGlyphCacheEntry glyphs[256];
     char family[256];
     int style;
     int size;
@@ -76,7 +84,6 @@ typedef struct SDLState {
     SDL_Renderer *renderer;
     SDL_Texture *texture;
     SDL_Surface *surface;
-    TTF_TextEngine *text_engine;
     URLTimer *timer;
     int sdl_initialized;
     int ttf_initialized;
@@ -90,6 +97,10 @@ typedef struct SDLState {
     char preedit[256];
     int has_preedit;
     int cursor_x, cursor_y, cursor_w, cursor_h;
+    char *clipboard_text;   /* last text written to or read from SDL clipboard */
+    double wheel_y;         /* fractional vertical wheel delta accumulator */
+    int texture_stale;      /* texture must be recreated from CPU surface */
+    int error_reported;
 } SDLState;
 
 static const char *sdl_geometry_str;
@@ -126,6 +137,15 @@ static const char * const sdl_fallback_families[] = {
 };
 
 static void sdl_event_timer(void *opaque);
+
+static void sdl_report_error(SDLState *st, const char *what)
+{
+    if (st && st->error_reported)
+        return;
+    fprintf(stderr, "%s: %s\n", what, SDL_GetError());
+    if (st)
+        st->error_reported = 1;
+}
 
 /******************************************************/
 /* string, file and platform font helpers */
@@ -634,26 +654,65 @@ static TTF_Font *sdl_font_find_font(QEditScreen *s, QEFont *font,
     return fd->font;
 }
 
-static int sdl_encode_utf8(char *dst, int dst_size,
-                           const char32_t *str, int len)
+/* Measure one glyph with the exact advance used for drawing.  qe.c lays out
+ * editor text one glyph at a time, so SDL_ttf string shaping (kerning,
+ * fractional advances) cannot be used for either metric or positioning. */
+static void sdl_glyph_measure(TTF_Font *f, char32_t cc,
+                              int *minxp, int *maxyp, int *advancep,
+                              int *drawablep)
 {
-    char tmp[8];
-    int i, n = 0;
+    int minx = 0, maxx = 0, miny = 0, maxy = 0, advance = 0;
 
-    for (i = 0; i < len; i++) {
-        char32_t c = str[i];
-        int l;
-
-        if (c == 0)
-            continue;
-        l = utf8_encode(tmp, c);
-        if (l <= 0 || n + l >= dst_size)
-            break;
-        memcpy(dst + n, tmp, l);
-        n += l;
+    if (cc >= ' ' && cc != 0x7f
+    &&  TTF_GetGlyphMetrics(f, cc, &minx, &maxx, &miny, &maxy, &advance)) {
+        *minxp = minx;
+        *maxyp = maxy;
+        *advancep = advance;
+        *drawablep = 1;
+        return;
     }
-    dst[n] = '\0';
-    return n;
+    *minxp = 0;
+    *maxyp = 0;
+    *drawablep = 0;
+    if (cc != 0) {
+        char utf8[8];
+        int n = utf8_encode(utf8, cc);
+        int w = 0, h = 0;
+
+        if (n > 0 && TTF_GetStringSize(f, utf8, n, &w, &h))
+            advance = w;
+    }
+    *advancep = advance;
+}
+
+static SDLGlyphCacheEntry *sdl_font_get_glyph(SDLFontData *fd,
+                                              TTF_Font *font, char32_t cc)
+{
+    SDL_Surface *surface;
+    TTF_ImageType image_type;
+    /* Bound memory and lookup time even when scrolling large Unicode files. */
+    SDLGlyphCacheEntry *glyph = &fd->glyphs[cc % countof(fd->glyphs)];
+
+    if (glyph->font == font && glyph->cc == cc)
+        return glyph;
+    surface = TTF_GetGlyphImage(font, cc, &image_type);
+    if (!surface && !TTF_FontHasGlyph(font, cc)) {
+        /* Render the font's .notdef glyph for missing characters. */
+        surface = TTF_GetGlyphImageForIndex(font, 0, &image_type);
+    }
+    if (!surface)
+        return NULL;
+    if (!SDL_SetSurfaceBlendMode(surface, SDL_BLENDMODE_BLEND)) {
+        SDL_DestroySurface(surface);
+        return NULL;
+    }
+    if (glyph->surface)
+        SDL_DestroySurface(glyph->surface);
+    glyph->font = font;
+    glyph->cc = cc;
+    glyph->surface = surface;
+    glyph->image_type = image_type;
+    return glyph;
 }
 
 static void sdl_fill_rect_color(SDL_Surface *surface,
@@ -879,6 +938,10 @@ static void sdl_dpy_close_font(QEditScreen *s, QEFont **fontp)
                 TTF_CloseFont(fd->fallbacks[i].font);
             qe_free(&fd->fallbacks[i].path);
         }
+        for (i = 0; i < countof(fd->glyphs); i++) {
+            if (fd->glyphs[i].surface)
+                SDL_DestroySurface(fd->glyphs[i].surface);
+        }
         qe_free(&fd->fallbacks);
         qe_free(&fd->missing);
         qe_free(&fd);
@@ -893,8 +956,7 @@ static void sdl_dpy_text_metrics(QEditScreen *s, QEFont *font,
                                  const char32_t *str, int len)
 {
     SDLFontData *fd = font->priv_data;
-    char utf8[MAX_SCREEN_WIDTH * 4 + 1];
-    int i = 0, w = 0, h = 0;
+    int i, w = 0;
     int ascent, descent;
 
     if (!fd || !fd->font) {
@@ -905,43 +967,17 @@ static void sdl_dpy_text_metrics(QEditScreen *s, QEFont *font,
     }
     ascent = font->ascent;
     descent = font->descent;
-    if (len == 1 && str[0] >= ' ' && str[0] != 0x7f) {
-        TTF_Font *f = sdl_font_find_font(s, font, fd, str[0]);
-        int minx, maxx, miny, maxy, advance, fa, fdes;
+    for (i = 0; i < len; i++) {
+        TTF_Font *f = sdl_font_find_font(s, font, fd, str[i]);
+        int minx, maxy, advance, drawable, fa, fdes;
 
         sdl_ttf_font_metrics(f, &fa, &fdes);
         if (fa > ascent)
             ascent = fa;
         if (fdes > descent)
             descent = fdes;
-        if (TTF_GetGlyphMetrics(f, str[0], &minx, &maxx, &miny, &maxy,
-                                &advance)) {
-            w = advance;
-        } else {
-            int n = sdl_encode_utf8(utf8, sizeof(utf8), str, 1);
-            if (n > 0)
-                TTF_GetStringSize(f, utf8, n, &w, &h);
-        }
-    } else {
-        while (i < len) {
-            int start = i, n, fa, fdes;
-            TTF_Font *f = sdl_font_find_font(s, font, fd, str[i]);
-
-            sdl_ttf_font_metrics(f, &fa, &fdes);
-            if (fa > ascent)
-                ascent = fa;
-            if (fdes > descent)
-                descent = fdes;
-            i++;
-            while (i < len && sdl_font_find_font(s, font, fd, str[i]) == f)
-                i++;
-            n = sdl_encode_utf8(utf8, sizeof(utf8), str + start, i - start);
-            if (n > 0) {
-                int rw = 0;
-                TTF_GetStringSize(f, utf8, n, &rw, &h);
-                w += rw;
-            }
-        }
+        sdl_glyph_measure(f, str[i], &minx, &maxy, &advance, &drawable);
+        w += advance;
     }
     metrics->font_ascent = ascent;
     metrics->font_descent = descent;
@@ -954,38 +990,43 @@ static void sdl_dpy_draw_text(QEditScreen *s, QEFont *font,
 {
     SDLState *st = s->priv_data;
     SDLFontData *fd = font->priv_data;
-    char utf8[MAX_SCREEN_WIDTH * 4 + 1];
-    int i = 0, w = 0, h = 0;
+    int i, x = x0, w;
 
     if (!st || !st->surface || !fd || !fd->font)
         return;
-    while (i < len) {
-        int start = i, n, rw = 0, ascent;
-        TTF_Font *f = sdl_font_find_font(s, font, fd, str[i]);
+    for (i = 0; i < len; i++) {
+        char32_t cc = str[i];
+        TTF_Font *f = sdl_font_find_font(s, font, fd, cc);
+        int minx, maxy, advance, drawable;
 
-        i++;
-        while (i < len && sdl_font_find_font(s, font, fd, str[i]) == f)
-            i++;
-        n = sdl_encode_utf8(utf8, sizeof(utf8), str + start, i - start);
-        if (n <= 0)
-            continue;
-        TTF_GetStringSize(f, utf8, n, &rw, &h);
-        {
-            TTF_Text *text = TTF_CreateText(st->text_engine, f, utf8, n);
-            if (text) {
-                int y0;
-                TTF_SetTextColor(text, QERGB_RED(color), QERGB_GREEN(color),
-                                 QERGB_BLUE(color), 255);
-                ascent = TTF_GetFontAscent(f);
-                if (ascent < 0)
-                    ascent = 0;
-                y0 = y_base - ascent;
-                TTF_DrawSurfaceText(text, x0 + w, y0, st->surface);
-                TTF_DestroyText(text);
+        sdl_glyph_measure(f, cc, &minx, &maxy, &advance, &drawable);
+        if (drawable) {
+            SDLGlyphCacheEntry *glyph = sdl_font_get_glyph(fd, f, cc);
+            if (glyph && glyph->surface
+            &&  glyph->surface->w > 0 && glyph->surface->h > 0
+            &&  glyph->image_type != TTF_IMAGE_INVALID) {
+                SDL_Rect dst;
+
+                dst.x = x + minx;
+                dst.y = y_base - maxy;
+                dst.w = glyph->surface->w;
+                dst.h = glyph->surface->h;
+                if (glyph->image_type == TTF_IMAGE_ALPHA) {
+                    SDL_SetSurfaceColorMod(glyph->surface,
+                                           QERGB_RED(color),
+                                           QERGB_GREEN(color),
+                                           QERGB_BLUE(color));
+                } else {
+                    SDL_SetSurfaceColorMod(glyph->surface, 255, 255, 255);
+                }
+                SDL_SetSurfaceAlphaMod(glyph->surface, 255);
+                if (!SDL_BlitSurface(glyph->surface, NULL, st->surface, &dst))
+                    sdl_report_error(st, "SDL_BlitSurface");
             }
         }
-        w += rw;
+        x += advance;
     }
+    w = x - x0;
     if (font->style & QE_FONT_DECORATION_MASK) {
         int y0 = y_base - font->ascent;
         int x1 = x0 + w;
@@ -1114,22 +1155,120 @@ static void sdl_preedit_restore(QEditScreen *s, unsigned char *saved,
     SDL_SetSurfaceClipRect(surface, had_clip ? clip_old : NULL);
 }
 
+static SDL_Texture *sdl_create_texture(QEditScreen *s, int w, int h)
+{
+    SDLState *st = s->priv_data;
+    SDL_Texture *texture;
+
+    if (!st || !st->renderer) {
+        SDL_SetError("No SDL renderer");
+        sdl_report_error(st, "SDL_CreateTexture");
+        return NULL;
+    }
+    texture = SDL_CreateTexture(st->renderer, SDL_PIXELFORMAT_ARGB8888,
+                                SDL_TEXTUREACCESS_STREAMING, w, h);
+    if (!texture) {
+        sdl_report_error(st, "SDL_CreateTexture");
+        return NULL;
+    }
+    if (!SDL_SetTextureScaleMode(texture, SDL_SCALEMODE_LINEAR))
+        sdl_report_error(st, "SDL_SetTextureScaleMode");
+    if (!SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_NONE))
+        sdl_report_error(st, "SDL_SetTextureBlendMode");
+    return texture;
+}
+
+/* Recreate the streaming texture from the authoritative CPU surface.  Used
+ * both for renderer device resets (even when the surface size is unchanged)
+ * and after a failed texture update. */
+static int sdl_recreate_texture(QEditScreen *s)
+{
+    SDLState *st = s->priv_data;
+    SDL_Texture *texture;
+
+    if (!st || !st->surface)
+        return -1;
+    texture = sdl_create_texture(s, st->surface->w, st->surface->h);
+    if (!texture) {
+        st->texture_stale = 1;
+        return -1;
+    }
+    if (st->texture)
+        SDL_DestroyTexture(st->texture);
+    st->texture = texture;
+    st->texture_stale = 0;
+    return 0;
+}
+
+static int sdl_recover_renderer(QEditScreen *s)
+{
+    SDLState *st = s->priv_data;
+
+    if (!st || !st->window)
+        return -1;
+    if (st->texture) {
+        SDL_DestroyTexture(st->texture);
+        st->texture = NULL;
+    }
+    st->texture_stale = 1;
+    if (st->renderer) {
+        SDL_DestroyRenderer(st->renderer);
+        st->renderer = NULL;
+    }
+    st->renderer = SDL_CreateRenderer(st->window, NULL);
+    if (!st->renderer) {
+        sdl_report_error(st, "SDL_CreateRenderer");
+        return -1;
+    }
+    if (st->surface && sdl_recreate_texture(s) < 0)
+        return -1;
+    return 0;
+}
+
 static void sdl_dpy_flush(QEditScreen *s)
 {
     SDLState *st = s->priv_data;
     unsigned char *saved = NULL;
     SDL_Rect save_rect, old_clip;
     int had_clip = 0;
+    int failed = 0;
 
-    if (!st || !st->renderer || !st->texture || !st->surface)
+    if (!st || !st->window || !st->surface)
         return;
+    if (!st->renderer) {
+        if (sdl_recover_renderer(s) < 0)
+            return;
+    }
+    if (!st->texture || st->texture_stale) {
+        if (sdl_recreate_texture(s) < 0)
+            return;
+    }
     sdl_preedit_prepare(s, &saved, &save_rect, &old_clip, &had_clip);
-    SDL_UpdateTexture(st->texture, NULL, st->surface->pixels,
-                      st->surface->pitch);
-    SDL_SetRenderDrawColor(st->renderer, 0, 0, 0, 255);
-    SDL_RenderClear(st->renderer);
-    SDL_RenderTexture(st->renderer, st->texture, NULL, NULL);
-    SDL_RenderPresent(st->renderer);
+    if (!SDL_UpdateTexture(st->texture, NULL, st->surface->pixels,
+                           st->surface->pitch)) {
+        sdl_report_error(st, "SDL_UpdateTexture");
+        st->texture_stale = 1;
+        failed = 1;
+    } else
+    if (!SDL_SetRenderDrawColor(st->renderer, 0, 0, 0, 255)) {
+        sdl_report_error(st, "SDL_SetRenderDrawColor");
+        failed = 1;
+    } else
+    if (!SDL_RenderClear(st->renderer)) {
+        sdl_report_error(st, "SDL_RenderClear");
+        failed = 1;
+    } else
+    if (!SDL_RenderTexture(st->renderer, st->texture, NULL, NULL)) {
+        sdl_report_error(st, "SDL_RenderTexture");
+        st->texture_stale = 1;
+        failed = 1;
+    } else
+    if (!SDL_RenderPresent(st->renderer)) {
+        sdl_report_error(st, "SDL_RenderPresent");
+        failed = 1;
+    }
+    if (!failed)
+        st->error_reported = 0;
     if (saved)
         sdl_preedit_restore(s, saved, &save_rect, &old_clip, had_clip);
 }
@@ -1138,12 +1277,29 @@ static int sdl_dpy_is_user_input_pending(QEditScreen *s)
 {
     (void)s;
     SDL_PumpEvents();
-    return SDL_HasEvents(SDL_EVENT_KEY_DOWN, SDL_EVENT_MOUSE_WHEEL);
+    return SDL_HasEvent(SDL_EVENT_KEY_DOWN)
+        || SDL_HasEvent(SDL_EVENT_TEXT_INPUT)
+        || SDL_HasEvent(SDL_EVENT_MOUSE_BUTTON_DOWN)
+        || SDL_HasEvent(SDL_EVENT_MOUSE_WHEEL);
+}
+
+static void sdl_set_clipboard_cache(SDLState *st, const char *text)
+{
+    char *copy;
+
+    if (!st)
+        return;
+    copy = text ? qe_strdup(text) : NULL;
+    if (text && !copy)
+        return;
+    qe_free(&st->clipboard_text);
+    st->clipboard_text = copy;
 }
 
 static void sdl_dpy_selection_activate(QEditScreen *s)
 {
     QEmacsState *qs = s->qs;
+    SDLState *st = s->priv_data;
     EditBuffer *b = qs->yank_buffers[qs->yank_current];
     char *buf;
     int size, len;
@@ -1155,14 +1311,23 @@ static void sdl_dpy_selection_activate(QEditScreen *s)
     if (!buf)
         return;
     len = eb_get_contents(b, buf, size, 0);
-    if (len > 0)
-        SDL_SetClipboardText(buf);
+    if (len > 0) {
+        /* SDL clipboard text is NUL terminated: the full cut/yank buffer
+         * remains intact in the yank ring, including embedded NUL bytes. */
+        buf[len] = '\0';
+        if (SDL_SetClipboardText(buf)) {
+            sdl_set_clipboard_cache(st, buf);
+        } else {
+            fprintf(stderr, "SDL_SetClipboardText: %s\n", SDL_GetError());
+        }
+    }
     qe_free(&buf);
 }
 
 static void sdl_dpy_selection_request(QEditScreen *s)
 {
     QEmacsState *qs = s->qs;
+    SDLState *st = s->priv_data;
     EditBuffer *b;
     char *text, *cur;
     int cur_size;
@@ -1171,6 +1336,12 @@ static void sdl_dpy_selection_request(QEditScreen *s)
     if (!text)
         return;
     if (!*text) {
+        SDL_free(text);
+        return;
+    }
+    /* Do not reimport our own (possibly NUL-truncated) clipboard or a
+     * clipboard text already observed, even if the yank ring changed. */
+    if (st && st->clipboard_text && !strcmp(st->clipboard_text, text)) {
         SDL_free(text);
         return;
     }
@@ -1184,6 +1355,7 @@ static void sdl_dpy_selection_request(QEditScreen *s)
                      && !memcmp(cur, text, cur_len));
             qe_free(&cur);
             if (same) {
+                sdl_set_clipboard_cache(st, text);
                 SDL_free(text);
                 return;
             }
@@ -1194,6 +1366,7 @@ static void sdl_dpy_selection_request(QEditScreen *s)
         eb_set_charset(b, &charset_utf8, EOL_UNIX);
         eb_write(b, 0, text, strlen(text));
     }
+    sdl_set_clipboard_cache(st, text);
     SDL_free(text);
 }
 
@@ -1216,40 +1389,52 @@ static void sdl_dpy_sound_bell(QEditScreen *s)
 static int sdl_create_surface(QEditScreen *s, int w, int h)
 {
     SDLState *st = s->priv_data;
+    SDL_Surface *surface, *old_surface;
+    SDL_Texture *texture, *old_texture;
     SDL_Rect full;
 
     if (w < 1)
         w = 1;
     if (h < 1)
         h = 1;
-    if (st->surface && st->texture
-    &&  st->surface->w == w && st->surface->h == h) {
+    if (st->surface && st->surface->w == w && st->surface->h == h) {
         s->width = w;
         s->height = h;
-        return 0;
+        if (st->texture && !st->texture_stale)
+            return 0;
+        return sdl_recreate_texture(s);
     }
-    if (st->surface) {
-        SDL_DestroySurface(st->surface);
-        st->surface = NULL;
+    if (!st->renderer) {
+        if (sdl_recover_renderer(s) < 0)
+            return -1;
     }
-    if (st->texture) {
-        SDL_DestroyTexture(st->texture);
-        st->texture = NULL;
-    }
-    st->surface = SDL_CreateSurface(w, h, SDL_PIXELFORMAT_ARGB8888);
-    if (!st->surface)
-        return -1;
-    st->texture = SDL_CreateTexture(st->renderer, SDL_PIXELFORMAT_ARGB8888,
-                                    SDL_TEXTUREACCESS_STREAMING, w, h);
-    if (!st->texture) {
-        SDL_DestroySurface(st->surface);
-        st->surface = NULL;
+    surface = SDL_CreateSurface(w, h, SDL_PIXELFORMAT_ARGB8888);
+    if (!surface) {
+        sdl_report_error(st, "SDL_CreateSurface");
         return -1;
     }
-    SDL_SetTextureScaleMode(st->texture, SDL_SCALEMODE_LINEAR);
-    SDL_SetTextureBlendMode(st->texture, SDL_BLENDMODE_NONE);
-    SDL_FillSurfaceRect(st->surface, NULL,
-                        SDL_MapSurfaceRGBA(st->surface, 0, 0, 0, 255));
+    if (!SDL_FillSurfaceRect(surface, NULL,
+                             SDL_MapSurfaceRGBA(surface, 0, 0, 0, 255))) {
+        sdl_report_error(st, "SDL_FillSurfaceRect");
+        SDL_DestroySurface(surface);
+        return -1;
+    }
+    texture = sdl_create_texture(s, w, h);
+    if (!texture) {
+        SDL_DestroySurface(surface);
+        return -1;
+    }
+    /* QE_EXPOSE_EVENT repaints the entire surface after a resize. */
+    old_surface = st->surface;
+    old_texture = st->texture;
+    st->surface = surface;
+    st->texture = texture;
+    st->texture_stale = 0;
+    st->error_reported = 0;
+    if (old_texture)
+        SDL_DestroyTexture(old_texture);
+    if (old_surface)
+        SDL_DestroySurface(old_surface);
     s->width = w;
     s->height = h;
     s->clip_x1 = 0;
@@ -1260,7 +1445,8 @@ static int sdl_create_surface(QEditScreen *s, int w, int h)
     full.y = 0;
     full.w = w;
     full.h = h;
-    SDL_SetSurfaceClipRect(st->surface, &full);
+    if (!SDL_SetSurfaceClipRect(st->surface, &full))
+        sdl_report_error(st, "SDL_SetSurfaceClipRect");
     return 0;
 }
 
@@ -1278,12 +1464,11 @@ static void sdl_dpy_close(QEditScreen *s)
         SDL_StopTextInput(st->window);
     if (st->preedit_font)
         sdl_dpy_close_font(s, &st->preedit_font);
-    if (st->text_engine)
-        TTF_DestroySurfaceTextEngine(st->text_engine);
     if (st->texture)
         SDL_DestroyTexture(st->texture);
     if (st->surface)
         SDL_DestroySurface(st->surface);
+    qe_free(&st->clipboard_text);
     if (st->renderer)
         SDL_DestroyRenderer(st->renderer);
     if (st->window)
@@ -1407,12 +1592,6 @@ static int sdl_dpy_init(QEditScreen *s, QEmacsState *qs, int w, int h)
     }
     if (sdl_create_surface(s, xsize, ysize) < 0) {
         fprintf(stderr, "SDL_CreateSurface: %s\n", SDL_GetError());
-        sdl_dpy_close(s);
-        return -1;
-    }
-    st->text_engine = TTF_CreateSurfaceTextEngine();
-    if (!st->text_engine) {
-        fprintf(stderr, "TTF_CreateSurfaceTextEngine: %s\n", SDL_GetError());
         sdl_dpy_close(s);
         return -1;
     }
@@ -1543,6 +1722,21 @@ static void sdl_send_motion(QEditScreen *s, float x, float y, SDL_Keymod mod)
     qe_handle_event(s->qs, &ev);
 }
 
+static int sdl_keycode_is_printable(SDL_Keycode key)
+{
+    return key >= ' ' && key != 0x7f && key < 0x40000000;
+}
+
+static int sdl_translate_key(SDL_Scancode scancode, SDL_Keymod mod, int *keyp)
+{
+    SDL_Keycode key = SDL_GetKeyFromScancode(scancode, mod, false);
+
+    if (!sdl_keycode_is_printable(key))
+        return 0;
+    *keyp = (int)key;
+    return 1;
+}
+
 static void sdl_handle_events(QEditScreen *s)
 {
     SDLState *st = s->priv_data;
@@ -1613,6 +1807,27 @@ static void sdl_handle_events(QEditScreen *s)
             if (ev.window.windowID == SDL_GetWindowID(st->window))
                 need_expose = 1;
             break;
+        case SDL_EVENT_RENDER_TARGETS_RESET:
+            if (ev.render.windowID == 0
+            ||  ev.render.windowID == SDL_GetWindowID(st->window))
+                need_expose = 1;
+            break;
+        case SDL_EVENT_RENDER_DEVICE_RESET:
+            if (ev.render.windowID == 0
+            ||  ev.render.windowID == SDL_GetWindowID(st->window)) {
+                if (sdl_recreate_texture(s) < 0)
+                    st->texture_stale = 1;
+                need_expose = 1;
+            }
+            break;
+        case SDL_EVENT_RENDER_DEVICE_LOST:
+            if (ev.render.windowID == 0
+            ||  ev.render.windowID == SDL_GetWindowID(st->window)) {
+                if (sdl_recover_renderer(s) < 0)
+                    st->texture_stale = 1;
+                need_expose = 1;
+            }
+            break;
         case SDL_EVENT_WINDOW_FOCUS_LOST:
             if (st->has_preedit) {
                 st->has_preedit = 0;
@@ -1678,29 +1893,35 @@ static void sdl_handle_events(QEditScreen *s)
                 sdl_send_key(s, get_modified_key(special, state));
                 break;
             }
-            if (mod & SDL_KMOD_MODE) {
+            /* AltGr and unmodified keystrokes normally arrive as text. */
+            if ((mod & SDL_KMOD_MODE)
+            ||  !(mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI))) {
                 st->suppress_text_input = 0;
-                break;
-            }
-            if (!(mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI))) {
-                if (!st->text_input_active) {
-                    SDL_Keycode k = SDL_GetKeyFromScancode(ev.key.scancode,
-                                                           mod, true);
-
-                    if (k >= ' ' && k != 0x7f && k < 0x40000000) {
-                        st->suppress_text_input = 1;
-                        sdl_send_key(s, get_modified_key((int)k,
-                                                         state & ~KEY_STATE_SHIFT));
-                    } else {
-                        st->suppress_text_input = 0;
-                    }
-                } else {
-                    st->suppress_text_input = 0;
+                if (!st->text_input_active
+                &&  sdl_translate_key(ev.key.scancode, mod, &key)) {
+                    st->suppress_text_input = 1;
+                    sdl_send_key(s, key);
                 }
                 break;
             }
+            /* Keep SDL's shortcut mapping for letters, including non-Latin
+               layouts. Resolve shifted punctuation such as M-< and C-_
+               through the keyboard layout, ignoring shortcut modifiers that
+               may themselves alter the layout character (e.g. Option). */
             key = (int)keycode;
-            if (key >= 0x40000000) {
+            if (!((key >= 'a' && key <= 'z')
+               || (key >= 'A' && key <= 'Z'))) {
+                SDL_Keymod layout_mod = mod & ~(SDL_KMOD_CTRL
+                                              | SDL_KMOD_ALT
+                                              | SDL_KMOD_GUI);
+                int translated;
+
+                if (!sdl_translate_key(ev.key.scancode, layout_mod,
+                                       &translated))
+                    translated = key;
+                key = translated;
+            }
+            if (!sdl_keycode_is_printable(key)) {
                 st->suppress_text_input = 0;
                 break;
             }
@@ -1732,12 +1953,21 @@ static void sdl_handle_events(QEditScreen *s)
             break;
         }
         case SDL_EVENT_MOUSE_WHEEL: {
-            int up = ev.wheel.y > 0;
-            int down = ev.wheel.y < 0;
-            if (up || down) {
+            double delta = ev.wheel.y;
+            int steps, i, count;
+
+            /* The signed delta already includes the OS scroll preference.
+             * Reject invalid deltas and bound the work per event. */
+            if (!(delta >= -1024 && delta <= 1024))
+                break;
+            st->wheel_y += delta;
+            steps = (int)st->wheel_y;
+            st->wheel_y -= steps;
+            count = steps < 0 ? -steps : steps;
+            for (i = 0; i < count; i++) {
                 sdl_send_button(s, QE_BUTTON_PRESS_EVENT,
                                 ev.wheel.mouse_x, ev.wheel.mouse_y,
-                                up ? QE_WHEEL_UP : QE_WHEEL_DOWN,
+                                steps > 0 ? QE_WHEEL_UP : QE_WHEEL_DOWN,
                                 SDL_GetModState());
             }
             break;

@@ -1956,7 +1956,7 @@ static int x11_dpy_draw_picture(QEditScreen *s,
     }
 
     im = XCreateImage(xs->display, xs->attr.visual, depth, ZPixmap, 0,
-                      NULL, dst_w, dst_h, 32, ip->linesize[0] / 4);
+                      NULL, dst_w, dst_h, 32, ip->linesize[0]);
     if (im == NULL) {
         qe_free_picture(&ip1);
         return 4;
@@ -1969,7 +1969,6 @@ static int x11_dpy_draw_picture(QEditScreen *s,
 
     if (ip->format == QEBITMAP_FORMAT_RGBA32) {
         im->data = (char *)(ip->data[0] + src_y * ip->linesize[0] + src_x * 4);
-        im->bytes_per_line = ip->linesize[0];
         update_rect(xs, dst_x, dst_y, dst_x + dst_w, dst_y + dst_h);
         status = XPutImage(xs->display, xs->dbuffer, xs->gc, im,
                            0, 0, dst_x, dst_y, dst_w, dst_h);

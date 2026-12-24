@@ -2618,7 +2618,8 @@ void do_kill_word(EditState *s, int n)
     }
 }
 
-void do_yank(EditState *s) {
+static void yank_buffer(EditState *s, int request_selection)
+{
     /* The behavior is different from emacs:
        emacs: with a C-u prefix, set mark at the end and point at the
          beginning of the yanked block. With a numeric prefix, yank
@@ -2636,7 +2637,8 @@ void do_yank(EditState *s) {
     do_delete_selection(s);
 
     /* if the GUI selection is used, it will be handled in the GUI code */
-    selection_request(qs->screen);
+    if (request_selection)
+        selection_request(qs->screen);
 
     s->b->mark = s->offset;
     b = qs->yank_buffers[qs->yank_current];
@@ -2648,6 +2650,11 @@ void do_yank(EditState *s) {
         }
     }
     qs->this_cmd_func = (CmdFunc)do_yank;
+}
+
+void do_yank(EditState *s)
+{
+    yank_buffer(s, TRUE);
 }
 
 void do_yank_pop(EditState *s)
@@ -2667,7 +2674,8 @@ void do_yank_pop(EditState *s)
         while (--qs->yank_current && !qs->yank_buffers[qs->yank_current])
             continue;
     }
-    do_yank(s);
+    /* Keep the selected ring entry even if the system clipboard differs. */
+    yank_buffer(s, FALSE);
 }
 
 void do_exchange_point_and_mark(EditState *s)

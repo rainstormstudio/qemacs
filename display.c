@@ -269,13 +269,18 @@ QEDisplay *probe_display(void)
     dpy = NULL;
     probe_max = 0;
     while (p != NULL) {
+        if (!p->dpy_probe) {
+            /* disabled because initialization failed */
+            p = p->next;
+            continue;
+        }
         if (want && *want
         &&  !strequal(p->name, want)
         &&  !(strequal(want, "tty") && strequal(p->name, "vt100"))) {
             p = p->next;
             continue;
         }
-        probe = p->dpy_probe ? p->dpy_probe() : 0;
+        probe = p->dpy_probe();
         if (probe >= probe_max) {
             probe_max = probe;
             dpy = p;
@@ -518,22 +523,30 @@ QEPicture *qe_create_picture(int width, int height,
                              QEBitmapFormat format, int flags)
 {
     QEPicture *ip;
-    unsigned int bits;
+    uint64_t stride;
+    int bits;
 
     bits = qe_picture_format_bits(format);
-    if (bits <= 0)
+    if (bits <= 0 || width <= 0 || height <= 0)
+        return NULL;
+
+    /* Align each row to 64 bits. Picture users compute byte offsets in int. */
+    stride = ((uint64_t)width * bits + 63) / 64 * 8;
+    if (stride > (unsigned int)(INT_MAX / height))
         return NULL;
 
     ip = qe_mallocz(QEPicture);
-    if (ip) {
-        /* align pixmap lines on 64 bit boundaries */
-        unsigned int wb = width * bits + 63 / 64 * 8;
-        ip->width = width;
-        ip->height = height;
-        ip->format = format;
-        ip->data[0] = qe_malloc_array(unsigned char, wb * height);
-        ip->linesize[0] = wb;
+    if (!ip)
+        return NULL;
+    ip->data[0] = qe_malloc_bytes((size_t)stride * height);
+    if (!ip->data[0]) {
+        qe_free(&ip);
+        return NULL;
     }
+    ip->width = width;
+    ip->height = height;
+    ip->format = format;
+    ip->linesize[0] = (int)stride;
     return ip;
 }
 
@@ -590,6 +603,7 @@ static int qe_picture_scale(QEPicture *to, int dst_x, int dst_y, int dst_w, int 
     if (from->format != QEBITMAP_FORMAT_RGBA32
     &&  from->format != QEBITMAP_FORMAT_BGRA32)
         return 1;
+
     {  // prevent -Wdeclaration-after-statement warning
 #if 0
     /* Bilinear interpolation */
@@ -623,23 +637,24 @@ static int qe_picture_scale(QEPicture *to, int dst_x, int dst_y, int dst_w, int 
         }
     }
 #else
-    int x, y, sx, sy, sx0, sy0, dx, dy, width = dst_w, height = dst_h;
+    int x, y, width = dst_w, height = dst_h;
+    int64_t sx, sy, sx0, sy0, dx, dy;
 
     /* Nearest-neighbor interpolation */
     dx = dy = sx0 = sy0 = 0;
     if (dst_w > 1) {
         if (dst_w > src_w) {
-            dx = src_w * 0x10000 / dst_w;
+            dx = (int64_t)src_w * 0x10000 / dst_w;
         } else {
-            dx = (src_w - 1) * 0x10000 / (dst_w - 1);
+            dx = (int64_t)(src_w - 1) * 0x10000 / (dst_w - 1);
             sx0 = 0x8000;
         }
     }
     if (dst_h > 1) {
         if (dst_h > src_h) {
-            dy = src_h * 0x10000 / dst_h;
+            dy = (int64_t)src_h * 0x10000 / dst_h;
         } else {
-            dy = (src_h - 1) * 0x10000 / (dst_h - 1);
+            dy = (int64_t)(src_h - 1) * 0x10000 / (dst_h - 1);
             sy0 = 0x8000;
         }
     }
@@ -665,6 +680,14 @@ int qe_picture_copy(QEPicture *to, int dst_x, int dst_y, int dst_w, int dst_h,
     const uint32_t *palette;
     int x, y, width = src_w, height = src_h;
     int res = 0;
+
+    if (!to || !from || !to->data[0] || !from->data[0])
+        return 1;
+    if (src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0
+    ||  src_x < 0 || src_y < 0 || dst_x < 0 || dst_y < 0
+    ||  src_w > from->width - src_x || src_h > from->height - src_y
+    ||  dst_w > to->width - dst_x || dst_h > to->height - dst_y)
+        return 1;
 
     if (src_w != dst_w || src_h != dst_h) {
         /* Generic scaling */
@@ -722,12 +745,11 @@ int qe_picture_copy(QEPicture *to, int dst_x, int dst_y, int dst_w, int dst_h,
             x = 0;
             if (src_x & 1) {
                 /* Convert incomplete left block */
-                dst[x] = palette[*src++ & 15];
-                x++;
+                dst[x++] = palette[*src++ & 15];
             }
             /* Convert middle block */
             w4 = x + ((width - x) & ~3);
-            for (x = 0; x < w4; x += 4, src += 2) {
+            for (; x < w4; x += 4, src += 2) {
                 dst[x + 0] = palette[src[0] >> 4];
                 dst[x + 1] = palette[src[0] & 15];
                 dst[x + 2] = palette[src[1] >> 4];
