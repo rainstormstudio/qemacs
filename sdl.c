@@ -581,15 +581,10 @@ static int sdl_font_add_file(QEditScreen *s, QEFont *font, SDLFontData *fd,
     fd->fallbacks[fd->nb_fallbacks].path = dup;
     fd->fallbacks[fd->nb_fallbacks].face = face;
     fd->nb_fallbacks++;
-    {
-        int ascent, descent;
-        sdl_ttf_font_metrics(ft, &ascent, &descent);
-        if (ascent > font->ascent)
-            font->ascent = ascent;
-        if (descent > font->descent)
-            font->descent = descent;
-    }
+    /* Do not update font->ascent/descent here: QEmacs caches line heights
+       from those metrics and all lines using the font would shift. */
     (void)s;
+    (void)font;
     return 1;
 }
 
@@ -900,6 +895,7 @@ static void sdl_dpy_text_metrics(QEditScreen *s, QEFont *font,
     SDLFontData *fd = font->priv_data;
     char utf8[MAX_SCREEN_WIDTH * 4 + 1];
     int i = 0, w = 0, h = 0;
+    int ascent, descent;
 
     if (!fd || !fd->font) {
         metrics->font_ascent = 1;
@@ -907,10 +903,17 @@ static void sdl_dpy_text_metrics(QEditScreen *s, QEFont *font,
         metrics->width = len;
         return;
     }
+    ascent = font->ascent;
+    descent = font->descent;
     if (len == 1 && str[0] >= ' ' && str[0] != 0x7f) {
         TTF_Font *f = sdl_font_find_font(s, font, fd, str[0]);
-        int minx, maxx, miny, maxy, advance;
+        int minx, maxx, miny, maxy, advance, fa, fdes;
 
+        sdl_ttf_font_metrics(f, &fa, &fdes);
+        if (fa > ascent)
+            ascent = fa;
+        if (fdes > descent)
+            descent = fdes;
         if (TTF_GetGlyphMetrics(f, str[0], &minx, &maxx, &miny, &maxy,
                                 &advance)) {
             w = advance;
@@ -921,9 +924,14 @@ static void sdl_dpy_text_metrics(QEditScreen *s, QEFont *font,
         }
     } else {
         while (i < len) {
-            int start = i, n;
+            int start = i, n, fa, fdes;
             TTF_Font *f = sdl_font_find_font(s, font, fd, str[i]);
 
+            sdl_ttf_font_metrics(f, &fa, &fdes);
+            if (fa > ascent)
+                ascent = fa;
+            if (fdes > descent)
+                descent = fdes;
             i++;
             while (i < len && sdl_font_find_font(s, font, fd, str[i]) == f)
                 i++;
@@ -935,8 +943,8 @@ static void sdl_dpy_text_metrics(QEditScreen *s, QEFont *font,
             }
         }
     }
-    metrics->font_ascent = font->ascent;
-    metrics->font_descent = font->descent;
+    metrics->font_ascent = ascent;
+    metrics->font_descent = descent;
     metrics->width = w;
 }
 
