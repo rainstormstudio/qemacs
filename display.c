@@ -26,6 +26,7 @@
 #include "qe.h"
 
 static QEDisplay *first_dpy;
+const char *display_driver;
 
 /* dummy display driver for initialization time */
 
@@ -257,12 +258,23 @@ int qe_register_display(QEmacsState *qs, QEDisplay *dpy)
 QEDisplay *probe_display(void)
 {
     QEDisplay *p, *dpy;
+    const char *want;
     int probe_max, probe;
+
+    want = display_driver;
+    if (!want || !*want)
+        want = getenv("QE_DISPLAY");
 
     p = first_dpy;
     dpy = NULL;
     probe_max = 0;
     while (p != NULL) {
+        if (want && *want
+        &&  !strequal(p->name, want)
+        &&  !(strequal(want, "tty") && strequal(p->name, "vt100"))) {
+            p = p->next;
+            continue;
+        }
         probe = p->dpy_probe ? p->dpy_probe() : 0;
         if (probe >= probe_max) {
             probe_max = probe;

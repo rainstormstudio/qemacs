@@ -948,6 +948,7 @@ int qe_free_mode_data(QEModeData *md);
 /* from tty.c */
 /* set from command line option to prevent GUI such as X11 */
 extern int force_tty;
+extern const char *display_driver;
 extern int tty_mk;
 extern int tty_mouse;
 extern int tty_clipboard;

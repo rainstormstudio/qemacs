@@ -11773,6 +11773,8 @@ static CmdLineOptionDef cmd_options[] = {
                   "keep a single window when loading multiple files"),
     CMD_LINE_BOOL("nw", "no-windows", &force_tty,
                   "force tty terminal usage"),
+    CMD_LINE_STRING("", "display-driver", "NAME", &display_driver,
+                    "select display backend (sdl, x11, vt100)"),
     CMD_LINE_FARG("c", "charset", "CHARSET", qe_set_tty_charset,
                   "specify tty charset"),
 #ifdef CONFIG_SESSION
@@ -12637,6 +12639,8 @@ static int qe_init(QEmacsState *qs, int argc, char **argv)
 
     /* handle options */
     _optind = qe_parse_command_line(qs, argc, argv);
+    if (force_tty)
+        display_driver = "vt100";
 
     /* load config file unless command line option given */
     if (!no_init_file) {

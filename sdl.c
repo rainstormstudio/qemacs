@@ -65,6 +65,11 @@ typedef struct SDLFontData {
     int max_missing;
 } SDLFontData;
 
+typedef struct SDLBitmap {
+    unsigned char *data;
+    int pitch;
+} SDLBitmap;
+
 typedef struct SDLState {
     QEmacsState *qs;
     SDL_Window *window;
@@ -77,9 +82,18 @@ typedef struct SDLState {
     int ttf_initialized;
     int text_input_active;
     int suppress_text_input;
+    float scale;
+    int scale_override;
+    QEFont *preedit_font;
+    int preedit_style;
+    int preedit_size;
+    char preedit[256];
+    int has_preedit;
+    int cursor_x, cursor_y, cursor_w, cursor_h;
 } SDLState;
 
 static const char *sdl_geometry_str;
+static const char *sdl_scale_str;
 static int sdl_font_ptsize;
 #ifdef CONFIG_FONTCONFIG
 static int sdl_fontconfig_initialized;
@@ -691,6 +705,26 @@ static void sdl_dpy_fill_rectangle(QEditScreen *s,
     sdl_fill_rect_color(st->surface, x, y, w, h, color);
 }
 
+static void sdl_update_text_input_area(SDLState *st)
+{
+    SDL_Rect rect;
+    int ww, wh;
+
+    if (!st || !st->window || !st->surface)
+        return;
+    if (!SDL_GetWindowSize(st->window, &ww, &wh) || ww <= 0 || wh <= 0)
+        return;
+    if (st->surface->w <= 0 || st->surface->h <= 0)
+        return;
+    rect.x = (int)((long long)st->cursor_x * ww / st->surface->w);
+    rect.y = (int)((long long)st->cursor_y * wh / st->surface->h);
+    rect.w = (int)((long long)st->cursor_w * ww / st->surface->w);
+    rect.h = (int)((long long)st->cursor_h * wh / st->surface->h);
+    if (rect.w < 1) rect.w = 1;
+    if (rect.h < 1) rect.h = 1;
+    SDL_SetTextInputArea(st->window, &rect, 0);
+}
+
 static void sdl_dpy_xor_rectangle(QEditScreen *s,
                                   int x, int y, int w, int h, QEColor color)
 {
@@ -701,6 +735,11 @@ static void sdl_dpy_xor_rectangle(QEditScreen *s,
 
     if (!st || !(surface = st->surface))
         return;
+    st->cursor_x = x;
+    st->cursor_y = y;
+    st->cursor_w = w;
+    st->cursor_h = h;
+    sdl_update_text_input_area(st);
     x2 = x + w;
     y2 = y + h;
     if (x < 0)
@@ -750,16 +789,20 @@ static void sdl_dpy_set_clip(QEditScreen *s, int x, int y, int w, int h)
 static QEFont *sdl_dpy_open_font(QEditScreen *s, int style, int size)
 {
     QEmacsState *qs = s->qs;
+    SDLState *st = s->priv_data;
     QEFont *font;
     SDLFontData *fd;
     char path[MAX_FILENAME_SIZE];
     char family_list[256];
     const char *default_family;
-    int face, font_index, bold, italic;
+    int face, font_index, bold, italic, pixel_size;
     char *list, *tok;
 
     if (size <= 0)
         size = 12;
+    pixel_size = size;
+    if (st && st->scale > 0.0f)
+        pixel_size = max_int(1, (int)(size * st->scale + 0.5f));
     font_index = (style & QE_FONT_FAMILY_MASK) - 1;
     if ((unsigned)font_index >= NB_FONT_FAMILIES)
         font_index = 0;
@@ -781,14 +824,14 @@ static QEFont *sdl_dpy_open_font(QEditScreen *s, int style, int size)
         qe_free(&fd);
         return NULL;
     }
-    fd->font = sdl_open_ttf_file(path, face, size, style);
+    fd->font = sdl_open_ttf_file(path, face, pixel_size, style);
     if (!fd->font) {
         qe_free(&font);
         qe_free(&fd);
         return NULL;
     }
     fd->style = style;
-    fd->size = size;
+    fd->size = pixel_size;
     pstrcpy(fd->primary_path, sizeof(fd->primary_path), path);
     fd->primary_face = face;
     pstrcpy(fd->family, sizeof(fd->family), family_list);
@@ -964,18 +1007,123 @@ static void sdl_dpy_draw_text(QEditScreen *s, QEFont *font,
     }
 }
 
+static int sdl_preedit_decode(const char *text, char32_t *out, int max)
+{
+    const char *p = text;
+    int n = 0;
+
+    while (p && *p && n < max) {
+        const char *p1 = p;
+        char32_t cc = utf8_decode(&p);
+        if (p == p1)
+            break;
+        out[n++] = cc;
+    }
+    return n;
+}
+
+static int sdl_preedit_prepare(QEditScreen *s, unsigned char **savedp,
+                               SDL_Rect *rectp, SDL_Rect *clip_old,
+                               int *had_clip)
+{
+    SDLState *st = s->priv_data;
+    SDL_Surface *surface;
+    char32_t chars[256];
+    QECharMetrics metrics;
+    unsigned char *saved;
+    int len, x, y, w, h, row, surf_w, surf_h;
+
+    *savedp = NULL;
+    *had_clip = 0;
+    if (!st || !st->surface || !st->has_preedit || !st->preedit_font)
+        return 0;
+    len = sdl_preedit_decode(st->preedit, chars, countof(chars));
+    if (len <= 0)
+        return 0;
+    surface = st->surface;
+    surf_w = surface->w;
+    surf_h = surface->h;
+    if (surf_w <= 0 || surf_h <= 0)
+        return 0;
+    sdl_dpy_text_metrics(s, st->preedit_font, &metrics, chars, len);
+    x = st->cursor_x;
+    y = st->cursor_y;
+    w = metrics.width + 4;
+    h = metrics.font_ascent + metrics.font_descent + 2;
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    if (w > surf_w) w = surf_w;
+    if (h > surf_h) h = surf_h;
+    if (x + w > surf_w) x = surf_w - w;
+    if (y + h > surf_h) y = surf_h - h;
+    if (w <= 0 || h <= 0)
+        return 0;
+    saved = qe_malloc_array(unsigned char, (size_t)w * h * 4);
+    if (!saved)
+        return 0;
+    *had_clip = SDL_GetSurfaceClipRect(surface, clip_old);
+    SDL_SetSurfaceClipRect(surface, NULL);
+    SDL_LockSurface(surface);
+    for (row = 0; row < h; row++) {
+        memcpy(saved + row * w * 4,
+               (unsigned char *)surface->pixels + (y + row) * surface->pitch + x * 4,
+               w * 4);
+    }
+    SDL_UnlockSurface(surface);
+    sdl_fill_rect_color(surface, x, y, w, h, QERGB(0x18, 0x30, 0x60));
+    sdl_dpy_draw_text(s, st->preedit_font, x + 2,
+                      y + 1 + metrics.font_ascent, chars, len,
+                      QERGB(0xff, 0xff, 0xff));
+    *savedp = saved;
+    rectp->x = x;
+    rectp->y = y;
+    rectp->w = w;
+    rectp->h = h;
+    return 1;
+}
+
+static void sdl_preedit_restore(QEditScreen *s, unsigned char *saved,
+                                SDL_Rect *rect, SDL_Rect *clip_old,
+                                int had_clip)
+{
+    SDLState *st = s->priv_data;
+    SDL_Surface *surface;
+    int row;
+
+    if (!st || !st->surface)
+        return;
+    surface = st->surface;
+    if (saved) {
+        SDL_LockSurface(surface);
+        for (row = 0; row < rect->h; row++) {
+            memcpy((unsigned char *)surface->pixels
+                   + (rect->y + row) * surface->pitch + rect->x * 4,
+                   saved + row * rect->w * 4, rect->w * 4);
+        }
+        SDL_UnlockSurface(surface);
+        qe_free(&saved);
+    }
+    SDL_SetSurfaceClipRect(surface, had_clip ? clip_old : NULL);
+}
+
 static void sdl_dpy_flush(QEditScreen *s)
 {
     SDLState *st = s->priv_data;
+    unsigned char *saved = NULL;
+    SDL_Rect save_rect, old_clip;
+    int had_clip = 0;
 
     if (!st || !st->renderer || !st->texture || !st->surface)
         return;
+    sdl_preedit_prepare(s, &saved, &save_rect, &old_clip, &had_clip);
     SDL_UpdateTexture(st->texture, NULL, st->surface->pixels,
                       st->surface->pitch);
     SDL_SetRenderDrawColor(st->renderer, 0, 0, 0, 255);
     SDL_RenderClear(st->renderer);
     SDL_RenderTexture(st->renderer, st->texture, NULL, NULL);
     SDL_RenderPresent(st->renderer);
+    if (saved)
+        sdl_preedit_restore(s, saved, &save_rect, &old_clip, had_clip);
 }
 
 static int sdl_dpy_is_user_input_pending(QEditScreen *s)
@@ -1066,6 +1214,12 @@ static int sdl_create_surface(QEditScreen *s, int w, int h)
         w = 1;
     if (h < 1)
         h = 1;
+    if (st->surface && st->texture
+    &&  st->surface->w == w && st->surface->h == h) {
+        s->width = w;
+        s->height = h;
+        return 0;
+    }
     if (st->surface) {
         SDL_DestroySurface(st->surface);
         st->surface = NULL;
@@ -1114,6 +1268,8 @@ static void sdl_dpy_close(QEditScreen *s)
     }
     if (st->window)
         SDL_StopTextInput(st->window);
+    if (st->preedit_font)
+        sdl_dpy_close_font(s, &st->preedit_font);
     if (st->text_engine)
         TTF_DestroySurfaceTextEngine(st->text_engine);
     if (st->texture)
@@ -1169,6 +1325,22 @@ static int sdl_dpy_init(QEditScreen *s, QEmacsState *qs, int w, int h)
     }
     st->ttf_initialized = 1;
 
+    st->scale = SDL_GetDisplayContentScale(SDL_GetPrimaryDisplay());
+    if (st->scale <= 0.0f)
+        st->scale = 1.0f;
+    {
+        const char *scale_str = sdl_scale_str ? sdl_scale_str
+                                              : getenv("QE_SDL_SCALE");
+        if (scale_str && *scale_str) {
+            char *end;
+            double val = strtod(scale_str, &end);
+            if (end != scale_str && val >= 1.0 && val <= 4.0) {
+                st->scale = (float)val;
+                st->scale_override = 1;
+            }
+        }
+    }
+
     if (sdl_font_ptsize)
         qe_styles[0].font_size = sdl_font_ptsize;
     get_style(&default_style, 0, 0);
@@ -1182,14 +1354,18 @@ static int sdl_dpy_init(QEditScreen *s, QEmacsState *qs, int w, int h)
     }
     font_ysize = max_int(1, font->ascent + font->descent);
     font_xsize = max_int(1, glyph_width(s, font, 'x'));
-    sdl_dpy_close_font(s, &font);
+    st->preedit_font = font;
+    st->preedit_style = default_style.font_style | QE_FONT_STYLE_UNDERLINE;
+    st->preedit_size = default_style.font_size;
+    font->style = st->preedit_style;
+    font->size = st->preedit_size;
 
     if (w > 0 && h > 0) {
         xsize = w;
         ysize = h;
     } else {
-        xsize = 128 * font_xsize;
-        ysize = 50 * font_ysize;
+        xsize = max_int(1, (int)(128.0f * font_xsize / st->scale + 0.5f));
+        ysize = max_int(1, (int)(50.0f * font_ysize / st->scale + 0.5f));
         if (sdl_geometry_str) {
             p = sdl_geometry_str;
             xsize = strtol_c(p, &p, 0);
@@ -1205,7 +1381,8 @@ static int sdl_dpy_init(QEditScreen *s, QEmacsState *qs, int w, int h)
     }
 
     st->window = SDL_CreateWindow("qemacs", xsize, ysize,
-                                  SDL_WINDOW_RESIZABLE);
+                                  SDL_WINDOW_RESIZABLE
+                                  | SDL_WINDOW_HIGH_PIXEL_DENSITY);
     if (!st->window) {
         fprintf(stderr, "SDL_CreateWindow: %s\n", SDL_GetError());
         sdl_dpy_close(s);
@@ -1217,7 +1394,9 @@ static int sdl_dpy_init(QEditScreen *s, QEmacsState *qs, int w, int h)
         sdl_dpy_close(s);
         return -1;
     }
-    SDL_GetWindowSize(st->window, &xsize, &ysize);
+    if (!SDL_GetWindowSizeInPixels(st->window, &xsize, &ysize)) {
+        SDL_GetWindowSize(st->window, &xsize, &ysize);
+    }
     if (sdl_create_surface(s, xsize, ysize) < 0) {
         fprintf(stderr, "SDL_CreateSurface: %s\n", SDL_GetError());
         sdl_dpy_close(s);
@@ -1317,6 +1496,21 @@ static void sdl_send_key(QEditScreen *s, int key)
     qe_handle_event(s->qs, &ev);
 }
 
+static void sdl_map_window_coords(QEditScreen *s, float x, float y,
+                                  int *xp, int *yp)
+{
+    SDLState *st = s->priv_data;
+    int ww = 0, wh = 0;
+
+    if (st && st->window && st->surface
+    &&  SDL_GetWindowSize(st->window, &ww, &wh) && ww > 0 && wh > 0) {
+        x = x * st->surface->w / ww;
+        y = y * st->surface->h / wh;
+    }
+    *xp = (int)(x + 0.5f);
+    *yp = (int)(y + 0.5f);
+}
+
 static void sdl_send_button(QEditScreen *s, int type, float x, float y,
                             int button, SDL_Keymod mod)
 {
@@ -1325,8 +1519,7 @@ static void sdl_send_button(QEditScreen *s, int type, float x, float y,
     qe_event_clear(&ev);
     ev.button_event.type = type;
     ev.button_event.shift = sdl_key_state(mod);
-    ev.button_event.x = (int)(x + 0.5f);
-    ev.button_event.y = (int)(y + 0.5f);
+    sdl_map_window_coords(s, x, y, &ev.button_event.x, &ev.button_event.y);
     ev.button_event.button = button;
     qe_handle_event(s->qs, &ev);
 }
@@ -1338,8 +1531,7 @@ static void sdl_send_motion(QEditScreen *s, float x, float y, SDL_Keymod mod)
     qe_event_clear(&ev);
     ev.motion_event.type = QE_MOTION_EVENT;
     ev.motion_event.shift = sdl_key_state(mod);
-    ev.motion_event.x = (int)(x + 0.5f);
-    ev.motion_event.y = (int)(y + 0.5f);
+    sdl_map_window_coords(s, x, y, &ev.motion_event.x, &ev.motion_event.y);
     qe_handle_event(s->qs, &ev);
 }
 
@@ -1348,6 +1540,7 @@ static void sdl_handle_events(QEditScreen *s)
     SDLState *st = s->priv_data;
     SDL_Event ev;
     int need_expose = 0;
+    int need_redraw = 0;
     int quit_sent = 0;
 
     if (!st || !st->window)
@@ -1370,20 +1563,75 @@ static void sdl_handle_events(QEditScreen *s)
             }
             break;
         case SDL_EVENT_WINDOW_RESIZED:
+        case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
             if (ev.window.windowID == SDL_GetWindowID(st->window)) {
                 int w, h;
-                SDL_GetWindowSize(st->window, &w, &h);
+                if (!SDL_GetWindowSizeInPixels(st->window, &w, &h)) {
+                    if (!SDL_GetWindowSize(st->window, &w, &h))
+                        break;
+                }
                 if (sdl_create_surface(s, w, h) == 0)
                     need_expose = 1;
+            }
+            break;
+        case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
+            if (ev.window.windowID == SDL_GetWindowID(st->window)) {
+                float scale = SDL_GetWindowDisplayScale(st->window);
+                if (!st->scale_override && scale > 0.0f
+                &&  (scale > st->scale + 0.001f
+                ||   scale < st->scale - 0.001f)) {
+                    int pstyle = st->preedit_style;
+                    int psize = st->preedit_size;
+                    st->scale = scale;
+                    free_font_cache(s);
+                    if (st->preedit_font) {
+                        sdl_dpy_close_font(s, &st->preedit_font);
+                        st->preedit_font = sdl_dpy_open_font(s, pstyle, psize);
+                        if (st->preedit_font) {
+                            st->preedit_font->style = pstyle;
+                            st->preedit_font->size = psize;
+                        }
+                    }
+                    {
+                        int w, h;
+                        if (SDL_GetWindowSizeInPixels(st->window, &w, &h))
+                            sdl_create_surface(s, w, h);
+                    }
+                    need_expose = 1;
+                }
             }
             break;
         case SDL_EVENT_WINDOW_EXPOSED:
             if (ev.window.windowID == SDL_GetWindowID(st->window))
                 need_expose = 1;
             break;
+        case SDL_EVENT_WINDOW_FOCUS_LOST:
+            if (st->has_preedit) {
+                st->has_preedit = 0;
+                st->preedit[0] = '\0';
+                need_redraw = 1;
+            }
+            break;
+        case SDL_EVENT_TEXT_EDITING:
+            if (ev.edit.windowID == SDL_GetWindowID(st->window)) {
+                if (ev.edit.text && *ev.edit.text) {
+                    pstrcpy(st->preedit, sizeof(st->preedit), ev.edit.text);
+                    st->has_preedit = 1;
+                } else {
+                    st->preedit[0] = '\0';
+                    st->has_preedit = 0;
+                }
+                need_redraw = 1;
+            }
+            break;
         case SDL_EVENT_TEXT_INPUT: {
             const char *p;
 
+            if (st->has_preedit) {
+                st->has_preedit = 0;
+                st->preedit[0] = '\0';
+                need_redraw = 1;
+            }
             if (st->suppress_text_input) {
                 st->suppress_text_input = 0;
                 break;
@@ -1497,6 +1745,8 @@ static void sdl_handle_events(QEditScreen *s)
         ev1.expose_event.type = QE_EXPOSE_EVENT;
         qe_handle_event(s->qs, &ev1);
     }
+    if (need_redraw && st->window)
+        qe_display(s->qs);
 }
 
 static void sdl_event_timer(void *opaque)
@@ -1510,6 +1760,142 @@ static void sdl_event_timer(void *opaque)
     if (st->window)
         st->timer = url_add_timer(s->qs->up, SDL_EVENT_POLL_INTERVAL, s,
                                   sdl_event_timer);
+}
+
+
+static int sdl_dpy_bmp_alloc(QEditScreen *s, QEBitmap *b)
+{
+    SDLBitmap *sb;
+    int w = b->width, h = b->height;
+
+    (void)s;
+    if (w <= 0 || h <= 0 || (long long)w * h * 4 > INT_MAX)
+        return -1;
+    sb = qe_mallocz(SDLBitmap);
+    if (!sb)
+        return -1;
+    sb->data = qe_malloc_array(unsigned char, (size_t)w * h * 4);
+    if (!sb->data) {
+        qe_free(&sb);
+        return -1;
+    }
+    sb->pitch = w * 4;
+    b->priv_data = sb;
+    b->format = QEBITMAP_FORMAT_RGBA32;
+    return 0;
+}
+
+static void sdl_dpy_bmp_free(QEditScreen *s, QEBitmap *b)
+{
+    SDLBitmap *sb = b->priv_data;
+
+    (void)s;
+    if (!sb)
+        return;
+    qe_free(&sb->data);
+    qe_free(&b->priv_data);
+}
+
+static void sdl_dpy_bmp_lock(QEditScreen *s, QEBitmap *b, QEPicture *pict,
+                             int x1, int y1, int w1, int h1)
+{
+    SDLBitmap *sb = b->priv_data;
+
+    (void)s;
+    memset(pict, 0, sizeof(*pict));
+    if (!sb)
+        return;
+    pict->width = w1;
+    pict->height = h1;
+    pict->format = b->format;
+    pict->data[0] = sb->data + y1 * sb->pitch + x1 * 4;
+    pict->linesize[0] = sb->pitch;
+}
+
+static void sdl_dpy_bmp_unlock(QEditScreen *s, QEBitmap *b)
+{
+    (void)s;
+    (void)b;
+}
+
+static void sdl_dpy_bmp_draw(QEditScreen *s, QEBitmap *b,
+                             int dst_x, int dst_y, int dst_w, int dst_h,
+                             qe__unused__ int offset_x, qe__unused__ int offset_y,
+                             qe__unused__ int flags)
+{
+    SDLState *st = s->priv_data;
+    SDLBitmap *sb = b->priv_data;
+    SDL_Surface *tmp;
+    SDL_Rect dstrect;
+
+    if (!st || !st->surface || !sb)
+        return;
+    if (dst_w <= 0) dst_w = b->width;
+    if (dst_h <= 0) dst_h = b->height;
+    tmp = SDL_CreateSurfaceFrom(b->width, b->height, SDL_PIXELFORMAT_ARGB8888,
+                                sb->data, sb->pitch);
+    if (!tmp)
+        return;
+    SDL_SetSurfaceBlendMode(tmp, SDL_BLENDMODE_BLEND);
+    dstrect.x = dst_x;
+    dstrect.y = dst_y;
+    dstrect.w = dst_w;
+    dstrect.h = dst_h;
+    SDL_BlitSurfaceScaled(tmp, NULL, st->surface, &dstrect,
+                          SDL_SCALEMODE_LINEAR);
+    SDL_DestroySurface(tmp);
+}
+
+static int sdl_dpy_draw_picture(QEditScreen *s,
+                                int dst_x, int dst_y, int dst_w, int dst_h,
+                                const QEPicture *ip0,
+                                int src_x, int src_y, int src_w, int src_h,
+                                int flags)
+{
+    SDLState *st = s->priv_data;
+    QEPicture *ip1 = NULL;
+    const QEPicture *ip = ip0;
+    SDL_Surface *tmp;
+    SDL_Rect srcrect, dstrect;
+
+    if (!st || !st->surface || !ip || dst_w <= 0 || dst_h <= 0
+    ||  src_w <= 0 || src_h <= 0)
+        return 1;
+    srcrect.x = src_x;
+    srcrect.y = src_y;
+    srcrect.w = src_w;
+    srcrect.h = src_h;
+    if (ip->format != QEBITMAP_FORMAT_RGBA32
+    ||  src_w != dst_w || src_h != dst_h) {
+        ip1 = qe_create_picture(dst_w, dst_h, QEBITMAP_FORMAT_RGBA32, 0);
+        if (!ip1)
+            return 2;
+        if (qe_picture_copy(ip1, 0, 0, dst_w, dst_h,
+                            ip0, src_x, src_y, src_w, src_h, flags)) {
+            qe_free_picture(&ip1);
+            return 3;
+        }
+        ip = ip1;
+        srcrect.x = srcrect.y = 0;
+        srcrect.w = dst_w;
+        srcrect.h = dst_h;
+    }
+    tmp = SDL_CreateSurfaceFrom(ip->width, ip->height,
+                                SDL_PIXELFORMAT_ARGB8888,
+                                ip->data[0], ip->linesize[0]);
+    if (!tmp) {
+        qe_free_picture(&ip1);
+        return 4;
+    }
+    SDL_SetSurfaceBlendMode(tmp, SDL_BLENDMODE_BLEND);
+    dstrect.x = dst_x;
+    dstrect.y = dst_y;
+    dstrect.w = dst_w;
+    dstrect.h = dst_h;
+    SDL_BlitSurface(tmp, &srcrect, st->surface, &dstrect);
+    SDL_DestroySurface(tmp);
+    qe_free_picture(&ip1);
+    return 0;
 }
 
 static QEDisplay sdl_dpy = {
@@ -1530,12 +1916,12 @@ static QEDisplay sdl_dpy = {
     sdl_dpy_selection_request,
     NULL, /* dpy_invalidate */
     NULL, /* dpy_cursor_at */
-    NULL, /* dpy_bmp_alloc */
-    NULL, /* dpy_bmp_free */
-    NULL, /* dpy_bmp_draw */
-    NULL, /* dpy_bmp_lock */
-    NULL, /* dpy_bmp_unlock */
-    NULL, /* dpy_draw_picture */
+    sdl_dpy_bmp_alloc,
+    sdl_dpy_bmp_free,
+    sdl_dpy_bmp_draw,
+    sdl_dpy_bmp_lock,
+    sdl_dpy_bmp_unlock,
+    sdl_dpy_draw_picture,
     sdl_dpy_full_screen,
     NULL, /* dpy_describe */
     sdl_dpy_sound_bell,
@@ -1547,6 +1933,8 @@ static QEDisplay sdl_dpy = {
 static CmdLineOptionDef cmd_options[] = {
     CMD_LINE_STRING("", "sdl-geometry", "WxH", &sdl_geometry_str,
                     "set SDL window size"),
+    CMD_LINE_STRING("", "sdl-scale", "SCALE", &sdl_scale_str,
+                    "override SDL display scale factor"),
     CMD_LINE_INT_ARG("", "sdl-font-size", "ptsize", &sdl_font_ptsize,
                      "set SDL default font size"),
     CMD_LINE_LINK()
