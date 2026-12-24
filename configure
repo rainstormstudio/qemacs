@@ -23,6 +23,21 @@ TMPS="${TMPDIR1}/qemacs-conf-${RANDOM}-$$-${RANDOM}.S"
 TMPH="${TMPDIR1}/qemacs-conf-${RANDOM}-$$-${RANDOM}.h"
 TMPMAK="${TMPDIR1}/qemacs-conf-${RANDOM}-$$-${RANDOM}.mak"
 
+# also look for development packages installed in the user's local prefix
+if test -n "$HOME" ; then
+    for _pcdir in "$HOME/.local/lib/pkgconfig" \
+                  "$HOME/.local/lib64/pkgconfig" \
+                  "$HOME/.local/share/pkgconfig" \
+                  "$HOME/.local/lib/$(uname -m)-linux-gnu/pkgconfig"; do
+        if test -d "$_pcdir" ; then
+            PKG_CONFIG_PATH="${PKG_CONFIG_PATH:+$PKG_CONFIG_PATH:}$_pcdir"
+        fi
+    done
+    if test -n "$PKG_CONFIG_PATH" ; then
+        export PKG_CONFIG_PATH
+    fi
+fi
+
 # default parameters
 prefix="/usr/local"
 cross_prefix=""
@@ -77,6 +92,12 @@ bigendian="no"
 
 tiny_only="no"
 tiny="yes"
+sdl="auto"
+sdl_found="no"
+SDL_CFLAGS=""
+SDL_LIBS=""
+fontconfig="no"
+html_set="no"
 x11="no"
 xv="no"
 xshm="no"
@@ -361,11 +382,15 @@ for opt do
       --enable-xrender | --disable-xrender)
         xrender="$value"
         ;;
+      --enable-sdl | --disable-sdl)
+        sdl="$value"
+        ;;
       --enable-png | --disable-png)
         png="$value"
         ;;
       --enable-html | --disable-html)
         html="$value"
+        html_set="yes"
         ;;
       --enable-plugins | --disable-plugins)
         plugins="$value"
@@ -415,6 +440,32 @@ if test "$atari" = "yes" ; then
     targetos="MiNT"
 fi
 
+# SDL3 display support (window/input plus SDL3_ttf font rendering)
+if test "$sdl" != "no" ; then
+    if pkg-config --exists sdl3 sdl3-ttf 2>/dev/null ; then
+        SDL_CFLAGS=`pkg-config --cflags sdl3 sdl3-ttf`
+        SDL_LIBS=`pkg-config --libs sdl3 sdl3-ttf`
+        sdl_found="yes"
+        if test "$win32" != "yes" -a "$cygwin" != "yes" -a "$mingw" != "yes" ; then
+            if pkg-config --exists fontconfig 2>/dev/null ; then
+                fontconfig="yes"
+                SDL_CFLAGS="$SDL_CFLAGS `pkg-config --cflags fontconfig`"
+                SDL_LIBS="$SDL_LIBS `pkg-config --libs fontconfig`"
+            else
+                sdl_found="no"
+            fi
+        fi
+    fi
+    if test "$sdl_found" = "yes" ; then
+        sdl="yes"
+        if test "$html_set" = "no" -a "$win32" != "yes" -a "$cygwin" != "yes" -a "$mingw" != "yes" ; then
+            html="yes"
+        fi
+    else
+        sdl="no"
+    fi
+fi
+
 if test "$win32" = "yes" ; then
     if test "$cygwin" = "yes" ; then
         cross_prefix="i686-pc-mingw32-"
@@ -461,7 +512,7 @@ if test "$x11" = "no" ; then
     xrender="no"
 fi
 
-if test "$x11" = "no" -a "$haiku" = "no" ; then
+if test "$x11" = "no" -a "$haiku" = "no" -a "$sdl" = "no" ; then
     png="no"
     ffmpeg="no"
     html="no"
@@ -576,6 +627,8 @@ echo "  version          " `$cc --version | head -n 1`
 echo "  cpu               $cpu"
 echo "  targetos          $targetos"
 echo "Tiny build          $tiny"
+echo "SDL3 support        $sdl"
+echo "Fontconfig support  $fontconfig"
 echo "X11 support         $x11"
 if test "$x11" = "yes" ; then
   echo "Xvideo support      $xv"
@@ -618,6 +671,8 @@ echo "LDFLAGS=$LDFLAGS" >> $TMPMAK
 echo "XCFLAGS=$XCFLAGS" >> $TMPMAK
 echo "XLIBS=$XLIBS" >> $TMPMAK
 echo "XLDFLAGS=$XLDFLAGS" >> $TMPMAK
+echo "SDL_CFLAGS=$SDL_CFLAGS" >> $TMPMAK
+echo "SDL_LIBS=$SDL_LIBS" >> $TMPMAK
 echo "EXE=$exe" >> $TMPMAK
 echo "TARGET_OS=$targetos" >> $TMPMAK
 echo "TARGET_ARCH=$cpu" >> $TMPMAK
@@ -710,6 +765,16 @@ fi
 if test "$haiku" = "yes" ; then
   echo "#define CONFIG_HAIKU 1" >> $TMPH
   echo "CONFIG_HAIKU=yes" >> $TMPMAK
+fi
+
+if test "$sdl" = "yes" ; then
+  echo "#define CONFIG_SDL 1" >> $TMPH
+  echo "CONFIG_SDL=yes" >> $TMPMAK
+fi
+
+if test "$fontconfig" = "yes" ; then
+  echo "#define CONFIG_FONTCONFIG 1" >> $TMPH
+  echo "CONFIG_FONTCONFIG=yes" >> $TMPMAK
 fi
 
 if test "$x11" = "yes" ; then

@@ -301,6 +301,12 @@ ifdef TARGET_X11
   endif
   LIBS += -lX11 $(DLLIBS)
 endif
+
+ifdef CONFIG_SDL
+  OBJS+= sdl.o
+  CFLAGS += $(SDL_CFLAGS)
+  LIBS += $(SDL_LIBS)
+endif
 endif	# TARGET_TINY
 
 SRCS:= $(OBJS:.o=.c)
